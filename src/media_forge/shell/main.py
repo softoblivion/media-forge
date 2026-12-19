@@ -11,15 +11,15 @@ The frozen exe starts here through build/entry.py. `--fake` runs the stand-in en
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import logging.handlers
 import os
-import socket
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from media_forge import __version__
 from media_forge.core.selfupdate import APPLY_FLAG, build_scheduler, build_updater, run_apply
@@ -34,7 +34,7 @@ SIZE_LADDER = ((630, 840), (600, 800), (570, 760), (540, 720), (510, 680), (480,
 START_SIZE = SIZE_LADDER[0]
 MIN_SIZE = SIZE_LADDER[-1]
 HTTP_PORT_FIRST = 42101  # fixed port range keeps the page origin (and its localStorage) stable between launches
-HTTP_PORT_TRIES = 40
+HTTP_PORT_TRIES = 40  # shell/pageserver.py holds the first free one
 LOG_NAME = "app.log"
 MSG_NOT_HANDED_OVER = "The files could not be added: the open Media Forge window did not answer."
 MSG_HAND_OVER_REFUSED = ("The files could not be added: the open Media Forge window runs as another user or without "
@@ -102,18 +102,6 @@ def resolve_icon() -> Optional[str]:
     return str(candidate) if candidate.is_file() else None
 
 
-def pick_http_port() -> int:
-    """First free port from the fixed range; 0 lets pywebview fall back to its own choice."""
-    for port in range(HTTP_PORT_FIRST, HTTP_PORT_FIRST + HTTP_PORT_TRIES):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            try:
-                probe.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-            return port
-    return 0
-
-
 def setup_logging(log_dir: Path, debug: bool) -> None:
     """Rotating app.log (1 MB x 3) for the `media_forge` loggers (core and shell) and pywebview; the console too with
     --debug. Safe in a windowed exe (no stderr)."""
@@ -154,6 +142,7 @@ class ShellPaths:
         self.log_dir = Path(getattr(paths, "log_dir", None) or self.home / "logs")
         self.webview_dir = Path(getattr(paths, "webview_dir", None) or self.home / "webview")
         self.updates_dir = Path(getattr(paths, "updates_dir", None) or self.home / "updates")
+        self.settings_file = Path(getattr(paths, "settings_file", None) or self.home / "settings.json")
         self.exe_path = getattr(paths, "exe_path", None)
         self._paths = paths
 
@@ -183,6 +172,60 @@ def resolve_paths(fake: bool) -> ShellPaths:
             raise
         return ShellPaths(load_fake_module().FakePaths())
     return ShellPaths(AppPaths())
+
+
+class EngineUnavailable(AttributeError):
+    """The engine failed to start or never began (the window did not show): it has no attributes to give. An
+    AttributeError, so `getattr(engine, name, default)` gives the default instead of waiting or raising."""
+
+
+class EngineHandle:
+    """The engine, created on a thread of its own once the window is on screen (`begin`), so the core's imports
+    (numpy, OpenCV, Pillow: about a quarter of a second) run while WebView2 starts and loads the page instead of before
+    the window. Reading an attribute waits until the engine exists; it raises EngineUnavailable at once when the
+    creation failed or never began, so a shutdown never waits for an engine that will not come."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._begun = False
+        self._done = threading.Event()
+        self._engine: Any = None
+
+    def begin(self, create: Callable[[], Any], on_ready: Optional[Callable[[Any], None]] = None,
+              on_error: Optional[Callable[[BaseException], None]] = None) -> bool:
+        """Run `create()` on a thread, once; then `on_ready(engine)` or `on_error(exc)` on that thread. True when this
+        call started it."""
+        with self._lock:
+            if self._begun:
+                return False
+            self._begun = True
+        threading.Thread(target=self._create, args=(create, on_ready, on_error), name="engine-start",
+                         daemon=True).start()
+        return True
+
+    def _create(self, create, on_ready, on_error) -> None:
+        try:
+            engine = create()
+        except Exception as exc:  # noqa: BLE001 - reported through on_error; callers get EngineUnavailable
+            self._done.set()
+            if on_error is not None:
+                on_error(exc)
+            return
+        self._engine = engine
+        self._done.set()
+        if on_ready is not None:
+            on_ready(engine)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        with self._lock:
+            begun = self._begun
+        if begun:
+            self._done.wait()
+        if self._engine is None:
+            raise EngineUnavailable(f"The app engine is not available ({name}).")
+        return getattr(self._engine, name)
 
 
 def build_engine(fake: bool, emit) -> Any:
@@ -234,6 +277,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     from . import instance, winutil
     from .bridge import Bridge, EventPump
+    from .pageserver import PageServer
 
     mutex = winutil.acquire_single_instance(MUTEX_NAME)
     took_over = mutex is None
@@ -262,27 +306,35 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     pump = EventPump()
-    try:
-        engine = build_engine(args.fake, pump.emit)
-    except Exception as exc:  # noqa: BLE001
-        log.exception("the engine could not be created")
-        winutil.message_box(WINDOW_TITLE, f"Could not start the app engine:\n{exc}", error=True)
-        return 4
-
+    # The engine is created once the window is on screen (EngineHandle); the window's Scale and bounds are read from
+    # the settings file alone.
+    engine = EngineHandle()
     bridge = Bridge(engine, pump, __version__)
-    try:
-        engine.start()  # loads the settings, starts the workers and the tool discovery; events wait in the pump
-    except Exception:  # noqa: BLE001
-        log.exception("engine start failed")
-    # Files of the command line and of later starts: queued now, shown when the page is ready (the pump keeps the
-    # events until then).
+
+    # Files of the command line and of later starts: queued once the engine exists, shown when the page is ready (the
+    # pump keeps the events until then).
     def add_given(files: list[str]) -> None:
         items = bridge._add_dropped(files, MSG_NO_MEDIA_GIVEN)
         log.info("%d item(s) added to the list", len(items))
 
-    if args.files:
-        log.info("adding %d path(s) from the command line", len(args.files))
-        add_given(args.files)
+    def create_engine() -> Any:
+        created = build_engine(args.fake, pump.emit)
+        try:
+            created.start()  # loads the settings, starts the workers and the tool discovery; events wait in the pump
+        except Exception:  # noqa: BLE001
+            log.exception("engine start failed")
+        return created
+
+    def engine_ready(_created: Any) -> None:
+        if args.files:
+            log.info("adding %d path(s) from the command line", len(args.files))
+            add_given(args.files)
+
+    def engine_failed(exc: BaseException) -> None:
+        log.error("the engine could not be created", exc_info=exc)
+        winutil.message_box(WINDOW_TITLE, f"Could not start the app engine:\n{exc}", error=True)
+        bridge._close_window()
+
     receiver.set_handler(add_given)
     try:
         updater = build_updater(paths, __version__, bridge._on_update_status, bridge._on_update_toast)
@@ -294,12 +346,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     # another DPI keeps the logical size and a sharp page (WindowHook, WM_DPICHANGED).
     if not winutil.set_per_monitor_dpi_awareness():
         log.info("per-monitor DPI awareness is not available")
-    percent, bounds = window_settings(engine)
+    percent, bounds = read_window_settings(paths.settings_file)
     import webview  # imported late: pulls in pythonnet and WinForms
+
+    # The page server holds its port from here on (a probe that lets the port go leaves it to any program).
+    pages = PageServer(ui_dir)
+    try:
+        pages.start(HTTP_PORT_FIRST, HTTP_PORT_TRIES)
+    except OSError as exc:
+        log.exception("the page could not be served")
+        winutil.message_box(WINDOW_TITLE, f"The window could not be started:\n{exc}", error=True)
+        receiver.stop()
+        bridge._shutdown()
+        logging.shutdown()
+        winutil.release_single_instance(mutex)
+        return 5
 
     window = webview.create_window(
         WINDOW_TITLE,
-        url=str(index),
+        url=pages.url,
         js_api=bridge,
         **initial_window_args(percent, bounds, winutil.monitors()),
         frameless=True,
@@ -310,7 +375,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         background_color=BACKGROUND,
     )
     bridge._attach_window(window)
-    _wire_window_events(window, bridge, engine, receiver)
+    _wire_window_events(window, bridge, engine, receiver, (percent, bounds),
+                        lambda: engine.begin(create_engine, engine_ready, engine_failed))
 
     try:
         webview.start(
@@ -318,7 +384,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             debug=args.debug,
             private_mode=False,
             storage_path=str(paths.webview_dir),
-            http_port=pick_http_port(),
             icon=resolve_icon(),
         )
     except Exception:  # noqa: BLE001 - a windowed exe has no console; show the reason
@@ -328,6 +393,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         receiver.stop()
         bridge._shutdown()
+        pages.stop()
         log.info("Media Forge stopped")
         logging.shutdown()
         winutil.release_single_instance(mutex)
@@ -335,15 +401,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     os._exit(0)
 
 
-def _wire_window_events(window: Any, bridge: Any, engine: Any, receiver: Any = None) -> None:
+def _wire_window_events(window: Any, bridge: Any, engine: Any, receiver: Any = None,
+                        window_start: Optional[tuple[int, Optional[dict]]] = None,
+                        start_engine: Optional[Callable[[], Any]] = None) -> None:
+    """The window's events; `window_start` is the (Scale, bounds) the shown window gets, `start_engine` begins the
+    engine's creation once the window is on screen."""
     state: dict[str, Any] = {"drop_wired": False, "native_done": False, "geometry": None}
 
     def on_shown() -> None:
         if not state["native_done"]:
             state["native_done"] = True
+            if start_engine is not None:
+                start_engine()  # first: its imports run while WebView2 starts the page
 
             def setup() -> None:
-                state["geometry"] = _setup_native_window(window, bridge)
+                state["geometry"] = _setup_native_window(window, bridge, window_start or (100, None))
 
             _on_ui_thread(window, setup)
             threading.Thread(target=bridge._start_updates, name="update-startup", daemon=True).start()
@@ -413,11 +485,22 @@ def _ui_result(window: Any, fn) -> Any:
     return result[0] if result else None
 
 
-def window_settings(engine: Any) -> tuple[int, Optional[dict]]:
-    """(Scale percent, stored window bounds or None) from the engine's settings."""
+def read_window_settings(path: Path) -> tuple[int, Optional[dict]]:
+    """(Scale percent, window bounds or None) read from the settings file alone, as the engine will load it, before
+    the engine exists; a missing or unreadable file gives the defaults and is left as it is (the engine keeps an
+    unreadable one as `settings.json.bad`)."""
+    from media_forge.core.settings import sanitize  # light: catalog and paths, no numpy / OpenCV / Pillow
+
     try:
-        settings = engine.get_settings() or {}
-    except Exception:  # noqa: BLE001
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    return window_settings(sanitize(raw))
+
+
+def window_settings(settings: Any) -> tuple[int, Optional[dict]]:
+    """(Scale percent, stored window bounds or None) from a settings object; anything malformed gives the default."""
+    if not isinstance(settings, dict):
         settings = {}
     try:
         percent = int(settings.get("ui_scale", 100))
@@ -578,9 +661,11 @@ class WindowGeometry:
         self._bridge._save_window_bounds(winutil.bounds_of(rect, hook.zoom, hook.scale()))
 
 
-def _setup_native_window(window: Any, bridge: Any) -> Optional[WindowGeometry]:
-    """On the UI thread after the form is shown: the resize hook, the saved Scale and bounds, DWM corners and border
-    colour, focus tracking. The zoom is set before the page shows anything (the page waits for the bridge)."""
+def _setup_native_window(window: Any, bridge: Any,
+                         window_start: tuple[int, Optional[dict]] = (100, None)) -> Optional[WindowGeometry]:
+    """On the UI thread after the form is shown: the resize hook, the saved Scale and bounds (`window_start`, read
+    before the engine exists), DWM corners and border colour, focus tracking. The zoom is set before the page shows
+    anything (the page waits for the bridge)."""
     from media_forge.core.settings import SCALE_STEPS
 
     from . import winutil
@@ -599,7 +684,7 @@ def _setup_native_window(window: Any, bridge: Any) -> Optional[WindowGeometry]:
             geometry = WindowGeometry(window, hook, bridge, SCALE_STEPS)
             bridge._attach_scale(lambda value: _on_ui_thread(window, lambda: geometry.set_scale(value)))
             bridge._attach_drag(lambda part: _ui_result(window, lambda: hook.begin_drag(part)))
-            geometry.start(*window_settings(bridge._engine))  # its `window` event carries `drag` and `scales`
+            geometry.start(*window_start)  # its `window` event carries `drag` and `scales`
             hook.on_size_end = geometry.save
             # after the message that reported the change: the refit resizes the window and sets the zoom
             hook.on_display = lambda: _post_to_ui(window, geometry.on_display)

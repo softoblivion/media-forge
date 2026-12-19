@@ -55,6 +55,7 @@ class AppPaths:
         self.webview_dir: Path = self.home / "webview"
         self.updates_dir: Path = self.home / "updates"
         self.versions_file: Path = self.bin_dir / "versions.json"
+        self.capabilities_file: Path = self.bin_dir / "capabilities.json"
         self.models_file: Path = self.models_dir / "models.json"
 
     def ensure(self) -> None:

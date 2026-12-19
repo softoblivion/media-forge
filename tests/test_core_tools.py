@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import http.server
+import json
 import shutil
 import sys
 import threading
@@ -12,6 +13,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from media_forge.core import procs, tools
 from media_forge.core.paths import AppPaths
@@ -136,6 +138,117 @@ class CapabilitiesTest(unittest.TestCase):
         missing = tools.probe_capabilities(None)
         self.assertEqual(missing["ffmpeg"], "missing")
         self.assertFalse(any(missing["nvenc"].values()))
+
+
+class CapabilityRecordTest(ScratchCase):
+    """A start whose ffmpeg, ffprobe and display drivers are the ones of an earlier start runs no tool: the earlier
+    probe's result is read from `bin/capabilities.json` (its NVENC test encodes start CUDA, which holds up WebView2's
+    GPU start and with it the first frame of the window)."""
+
+    FIRST = {"ffmpeg_version": "9.0.2", "encoders": ["h264_nvenc", "libx264"],
+             "nvenc": {"h264": True, "h265": False, "av1": False}, "gpu_name": "Test GPU"}
+
+    def setUp(self) -> None:
+        home = self.out / f"home_{self._testMethodName}"
+        self.paths = AppPaths(home=home)
+        self.paths.ensure()
+        self.tool_dir = self.out / f"tools_{self._testMethodName}"
+        self.tool_dir.mkdir(parents=True, exist_ok=True)
+        (self.tool_dir / "ffmpeg.exe").write_bytes(b"ffmpeg")
+        (self.tool_dir / "ffprobe.exe").write_bytes(b"ffprobe")
+        self.tool = tools.FFmpeg(str(self.tool_dir / "ffmpeg.exe"), str(self.tool_dir / "ffprobe.exe"), "path")
+        self.drivers = [["Test GPU", "32.0.16.1742", "pci\\ven_10de&dev_2705"]]
+        self.result = dict(self.FIRST)
+        self.probes = 0
+        no_tool = tools.probe_capabilities(None)
+
+        def probe(tool):
+            if tool is None:
+                return json_copy(no_tool)
+            self.probes += 1
+            caps = json_copy(no_tool)
+            caps.update(ffmpeg="ready", ffmpeg_path=tool.ffmpeg, **json_copy(self.result))
+            return caps
+
+        patches = [mock.patch.object(tools, "probe_capabilities", probe),
+                   mock.patch.object(tools, "display_drivers", lambda: json_copy(self.drivers))]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def caps(self) -> dict:
+        return tools.capabilities(self.tool, self.paths)
+
+    def test_unchanged_tools_and_drivers_are_not_probed_again(self):
+        first = self.caps()
+        second = self.caps()
+        self.assertEqual(self.probes, 1)
+        for key in ("ffmpeg", "ffmpeg_version", "ffmpeg_path", "encoders", "nvenc", "gpu_name", "avif", "heif"):
+            self.assertEqual(second[key], first[key], key)
+        self.assertTrue(self.paths.capabilities_file.is_file())
+
+    def test_a_changed_ffmpeg_is_probed_again(self):
+        self.caps()
+        (self.tool_dir / "ffmpeg.exe").write_bytes(b"ffmpeg, a newer build")
+        self.result["ffmpeg_version"] = "9.1"
+        self.assertEqual(self.caps()["ffmpeg_version"], "9.1")
+        self.assertEqual(self.probes, 2)
+
+    def test_another_ffmpeg_path_is_probed_again(self):
+        self.caps()
+        other = self.out / f"other_{self._testMethodName}"
+        other.mkdir(parents=True, exist_ok=True)
+        for name in ("ffmpeg.exe", "ffprobe.exe"):
+            (other / name).write_bytes((self.tool_dir / name).read_bytes())
+        self.tool = tools.FFmpeg(str(other / "ffmpeg.exe"), str(other / "ffprobe.exe"), "bin")
+        self.assertEqual(self.caps()["ffmpeg_path"], str(other / "ffmpeg.exe"))
+        self.assertEqual(self.probes, 2)
+
+    def test_a_changed_display_driver_is_probed_again(self):
+        self.caps()
+        self.drivers = [["Test GPU", "32.0.16.1800", "pci\\ven_10de&dev_2705"]]
+        self.result["nvenc"] = {"h264": True, "h265": True, "av1": True}
+        self.assertTrue(self.caps()["nvenc"]["av1"])
+        self.assertEqual(self.probes, 2)
+
+    def test_an_old_record_is_probed_again(self):
+        self.caps()
+        record = json.loads(self.paths.capabilities_file.read_text(encoding="utf-8"))
+        record["probed_at"] -= tools.CAPS_RECORD_MAX_AGE + 60
+        self.paths.capabilities_file.write_text(json.dumps(record), encoding="utf-8")
+        self.caps()
+        self.assertEqual(self.probes, 2)
+
+    def test_a_failed_probe_is_tried_again_next_time(self):
+        self.result.update(ffmpeg_version=None, encoders=[])
+        self.caps()
+        self.caps()
+        self.assertEqual(self.probes, 2)
+
+    def test_an_unreadable_record_is_probed_again_and_replaced(self):
+        self.paths.capabilities_file.write_text("{not json", encoding="utf-8")
+        self.assertEqual(self.caps()["gpu_name"], "Test GPU")
+        self.assertEqual(self.probes, 1)
+        self.caps()
+        self.assertEqual(self.probes, 1)
+
+    def test_no_tool_is_never_recorded(self):
+        caps = tools.capabilities(None, self.paths)
+        self.assertEqual(caps["ffmpeg"], "missing")
+        self.assertFalse(self.paths.capabilities_file.exists())
+
+    def test_display_drivers_reads_the_registry_without_a_process(self):
+        mock.patch.stopall()
+        with mock.patch.object(procs, "run", side_effect=AssertionError("no process")):
+            drivers = tools.display_drivers()
+        self.assertIsInstance(drivers, list)
+        for entry in drivers:
+            self.assertEqual(len(entry), 3)
+            self.assertTrue(all(isinstance(v, str) for v in entry))
+
+
+def json_copy(value):
+    return json.loads(json.dumps(value))
 
 
 class ProcsTest(ScratchCase):

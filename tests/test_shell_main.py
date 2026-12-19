@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import socket
 import sys
 import threading
 import time
@@ -74,15 +73,6 @@ class MainHelpersTest(unittest.TestCase):
                 mock.patch.object(sys, "_MEIPASS", "C:\\mei", create=True):
             self.assertEqual(main.resolve_ui_dir(), Path("C:\\mei") / "media_forge" / "ui")
 
-    def test_port_range_skips_busy_port(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
-            try:
-                busy.bind(("127.0.0.1", main.HTTP_PORT_FIRST))
-            except OSError:
-                pass  # already taken by something else: still busy for the probe
-            port = main.pick_http_port()
-        self.assertTrue(port == 0 or main.HTTP_PORT_FIRST < port < main.HTTP_PORT_FIRST + main.HTTP_PORT_TRIES)
-
     def test_shell_paths_from_core_paths(self):
         class CorePaths:
             home = Path("C:\\data")
@@ -145,19 +135,78 @@ class WindowSettingsTest(unittest.TestCase):
     SECOND = ((1920, 0, 4480, 1400), 1.5, False)
 
     def test_window_settings_read_safely(self):
-        class Engine:
-            def __init__(self, data):
-                self.data = data
-
-            def get_settings(self):
-                if isinstance(self.data, Exception):
-                    raise self.data
-                return self.data
-
         bounds = {"x": 1, "y": 2, "width": 630, "height": 840}
-        self.assertEqual(main.window_settings(Engine({"ui_scale": 150, "window_bounds": bounds})), (150, bounds))
-        self.assertEqual(main.window_settings(Engine({"ui_scale": "x", "window_bounds": {"x": 1}})), (100, None))
-        self.assertEqual(main.window_settings(Engine(RuntimeError("down"))), (100, None))
+        self.assertEqual(main.window_settings({"ui_scale": 150, "window_bounds": bounds}), (150, bounds))
+        self.assertEqual(main.window_settings({"ui_scale": "x", "window_bounds": {"x": 1}}), (100, None))
+        self.assertEqual(main.window_settings(None), (100, None))
+
+    def test_window_settings_are_read_from_the_file_before_the_engine_exists(self):
+        folder = Path(os.environ.get("MEDIA_FORGE_HOME") or os.environ.get("TEMP", ".")) / f"winset_{uuid.uuid4().hex}"
+        folder.mkdir(parents=True)
+        path = folder / "settings.json"
+        self.assertEqual(main.read_window_settings(path), (100, None))  # no file yet: the first start
+        bounds = {"x": 10, "y": 20, "width": 600, "height": 800}
+        path.write_text('{"ui_scale": 125, "window_bounds": %s}' % str(bounds).replace("'", '"'), encoding="utf-8")
+        self.assertEqual(main.read_window_settings(path), (125, bounds))
+        path.write_text("{not json", encoding="utf-8")
+        self.assertEqual(main.read_window_settings(path), (100, None))
+        self.assertEqual(path.read_text(encoding="utf-8"), "{not json")  # repairing the file is the engine's job
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["settings.json"])
+
+    def test_the_engine_is_created_once_when_the_window_shows(self):
+        class Event:
+            def __init__(self):
+                self.handlers = []
+
+            def __iadd__(self, handler):
+                self.handlers.append(handler)
+                return self
+
+        window = type("Window", (), {"native": None})()
+        window.events = type("Events", (), {})()
+        window.events.shown, window.events.loaded, window.events.closing = Event(), Event(), Event()
+        bridge = mock.Mock(_start_updates=lambda: None)
+        started = []
+        main._wire_window_events(window, bridge, None, None, (100, None), lambda: started.append(1))
+        self.assertEqual(started, [])  # nothing before the window is on screen
+        window.events.shown.handlers[0]()
+        window.events.shown.handlers[0]()
+        self.assertEqual(started, [1])
+
+    def test_the_engine_handle_waits_for_the_engine(self):
+        handle = main.EngineHandle()
+        engine = mock.Mock()
+        engine.get_settings.return_value = {"theme": "nova"}
+
+        def create():
+            time.sleep(0.2)
+            return engine
+
+        ready = []
+        self.assertTrue(handle.begin(create, on_ready=ready.append))
+        self.assertFalse(handle.begin(create))  # once
+        self.assertEqual(handle.get_settings(), {"theme": "nova"})  # waited for the engine
+        deadline = time.monotonic() + 5
+        while not ready and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(ready, [engine])
+
+    def test_an_engine_that_failed_or_never_began_is_unavailable_at_once(self):
+        never = main.EngineHandle()
+        start = time.monotonic()
+        with self.assertRaises(main.EngineUnavailable):
+            never.cancel_all()
+        self.assertIsNone(getattr(never, "save_settings", None))  # a shutdown never waits for an engine that won't come
+        self.assertLess(time.monotonic() - start, 0.5)
+        failed = main.EngineHandle()
+        errors = []
+        failed.begin(lambda: (_ for _ in ()).throw(RuntimeError("no core")), on_error=errors.append)
+        with self.assertRaises(main.EngineUnavailable):
+            failed.state()
+        deadline = time.monotonic() + 5
+        while not errors and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual([str(e) for e in errors], ["no core"])
 
     def test_initial_args_without_bounds_are_the_start_size(self):
         self.assertEqual(main.initial_window_args(100, None, [self.PRIMARY]), {"width": 630, "height": 840})

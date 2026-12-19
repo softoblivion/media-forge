@@ -8,6 +8,7 @@ extracted through `.part` files.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -33,6 +34,11 @@ FFMPEG_SUMS = "checksums.sha256"
 USER_AGENT = "MediaForge/1 (Windows)"
 NVENC_ENCODERS = {"h264": "h264_nvenc", "h265": "hevc_nvenc", "av1": "av1_nvenc"}
 NVENC_TIMEOUT = 10.0
+# The capability probe's result is reused from `bin/capabilities.json` while the tools and the display drivers stay
+# the same; after a week the probe runs again, so a test encode that failed by chance (a busy GPU) is repeated.
+RECORDED_CAPS = ("ffmpeg_version", "encoders", "nvenc", "gpu_name")
+CAPS_RECORD_MAX_AGE = 7 * 24 * 3600.0
+DISPLAY_CLASS_KEY = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
 
 ProgressFn = Callable[[int, int | None], None]
 
@@ -258,6 +264,101 @@ def probe_capabilities(tool: FFmpeg | None) -> dict:
                 caps["nvenc"][codec] = bool(future.result())
             caps["gpu_name"] = name_future.result()
     return caps
+
+
+def display_drivers() -> list[list[str]]:
+    """[description, driver version, device id] of every display adapter, read from the registry without starting a
+    process: a new GPU or driver makes the capability record stale."""
+    try:
+        import winreg
+    except ImportError:  # not Windows
+        return []
+
+    def text(key, name: str) -> str:
+        try:
+            return str(winreg.QueryValueEx(key, name)[0])
+        except OSError:
+            return ""
+
+    adapters: list[list[str]] = []
+    try:
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, DISPLAY_CLASS_KEY)
+    except OSError:
+        return adapters
+    with root:
+        index = 0
+        while True:
+            try:
+                name = winreg.EnumKey(root, index)
+            except OSError:
+                break
+            index += 1
+            if not name.isdigit():
+                continue
+            try:
+                with winreg.OpenKey(root, name) as key:
+                    adapters.append([text(key, value) for value in ("DriverDesc", "DriverVersion", "MatchingDeviceId")])
+            except OSError:
+                continue
+    return adapters
+
+
+def _file_identity(path: str) -> list | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return [os.path.normcase(os.path.abspath(path)), st.st_size, st.st_mtime_ns]
+
+
+def capabilities(tool: FFmpeg | None, paths: AppPaths) -> dict:
+    """`probe_capabilities(tool)`, or the result of an earlier probe recorded in `paths.capabilities_file` while
+    ffmpeg and ffprobe are the same files (path, size, modification time), the display drivers are the same and the
+    record is younger than CAPS_RECORD_MAX_AGE. A start with unchanged tools runs no process: the probe's NVENC test
+    encodes start CUDA, which holds up WebView2's GPU start, and with it the window's first frame, by up to a second.
+    A probe without a version or an encoder list is not recorded, so the next start probes again."""
+    if tool is None:
+        return probe_capabilities(None)
+    identity = [_file_identity(tool.ffmpeg), _file_identity(tool.ffprobe)]
+    key = {"tools": identity, "drivers": display_drivers()}
+    recorded = _read_capability_record(paths.capabilities_file, key) if None not in identity else None
+    if recorded is not None:
+        from .catalog import heif_supported
+
+        return {"ffmpeg": "ready", "ffmpeg_path": tool.ffmpeg, "avif": avif_supported(), "heif": heif_supported(),
+                **recorded}
+    caps = probe_capabilities(tool)
+    if None not in identity and caps.get("ffmpeg_version") and caps.get("encoders"):
+        record = {"key": key, "probed_at": time.time(), "caps": {name: caps[name] for name in RECORDED_CAPS}}
+        try:
+            atomic_write_json(paths.capabilities_file, record)
+        except OSError as exc:
+            log.warning("the capability record could not be written: %s", exc)
+    return caps
+
+
+def _read_capability_record(path: Path, key: dict) -> dict | None:
+    """The recorded fields of RECORDED_CAPS when the record at `path` was made for `key` and is recent, else None."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict) or record.get("key") != key:
+            return None
+        if not 0 <= time.time() - float(record["probed_at"]) < CAPS_RECORD_MAX_AGE:
+            return None
+        caps = record["caps"]
+        nvenc = caps["nvenc"]
+        valid = (isinstance(caps["ffmpeg_version"], str) and caps["ffmpeg_version"]
+                 and isinstance(caps["encoders"], list) and caps["encoders"]
+                 and all(isinstance(name, str) for name in caps["encoders"])
+                 and isinstance(nvenc, dict) and set(nvenc) == set(NVENC_ENCODERS)
+                 and all(isinstance(flag, bool) for flag in nvenc.values())
+                 and (caps["gpu_name"] is None or isinstance(caps["gpu_name"], str)))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.info("the capability record is not usable (%s); probing the tools", exc)
+        return None
+    return {name: caps[name] for name in RECORDED_CAPS} if valid else None
 
 
 def public_capabilities(caps: dict) -> dict:

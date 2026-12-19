@@ -5,8 +5,9 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from unittest import mock
 
-from media_forge.core import catalog
+from media_forge.core import catalog, procs
 from media_forge.core.engine import Engine
 from media_forge.core.errors import Cancelled, UserError
 from media_forge.core.jobs import Item, JobQueue
@@ -36,6 +37,31 @@ def wait_for(predicate, timeout: float = 60.0) -> bool:
             return True
         time.sleep(0.05)
     return False
+
+
+@needs_ffmpeg
+class DiscoveryRecordTest(ScratchCase):
+    def test_a_second_start_with_the_same_tools_runs_no_tool(self):
+        home = self.out / "home_record"
+        first = Engine(Recorder(), "0.1.0", paths=AppPaths(home=home), allow_download=False)
+        first.start()
+        self.assertTrue(first.wait_tools(60))
+        caps = first.capabilities()
+        first.stop()
+        runs = []
+        real_run = procs.run
+
+        def counting(args, *a, **kw):
+            runs.append(args)
+            return real_run(args, *a, **kw)
+
+        with mock.patch.object(procs, "run", counting):
+            second = Engine(Recorder(), "0.1.0", paths=AppPaths(home=home), allow_download=False)
+            second.start()
+            self.assertTrue(second.wait_tools(60))
+            self.assertEqual(second.capabilities(), caps)
+            second.stop()
+        self.assertEqual(runs, [])
 
 
 @needs_ffmpeg

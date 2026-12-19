@@ -43,8 +43,12 @@ scripts\run_dev.bat [--fake] [--ui-dir PATH] [FILE_OR_FOLDER ...]
 - `FILE_OR_FOLDER ...`: added to the list at start, as from Explorer; with an instance already running they are
   handed to it and the second start ends.
 
-The window loads `ui\index.html` through pywebview's local HTTP server on `http://127.0.0.1:<port>/`, the first free
-port from 42101 to 42140, so the page origin and its `localStorage` stay the same between launches. Logs:
+The window loads `ui\index.html` from the shell's own page server (`shell\pageserver.py`) on
+`http://127.0.0.1:<port>/`: the first free port from 42101 to 42140, held from the moment it is chosen, so the page
+origin and its `localStorage` stay the same between launches. It answers from its own content-type table
+(pywebview's server reads every type of the Windows registry on its first request, about 0.25 s) and sends every file
+with `Cache-Control: no-cache` and an ETag, so WebView2 asks again for each file and gets a 304 when it is unchanged.
+Logs:
 `<data folder>\logs\app.log` (rotating, 1 MB x 3; core, shell, UI `log()` calls and pywebview warnings). A
 development run also checks GitHub for a newer release (the updater's normal behaviour); applying an update works
 only in the packaged exe.
@@ -78,7 +82,8 @@ window and is skipped off Windows):
 | `test_shell_instance.py` | hand-over of a second start's files: message format, pipe receiver, sender |
 | `test_shell_selfupdate.py` | the `core\selfupdate.py` adapter: repository, asset, names, environment variable, exe path when frozen, scheduler, `--apply-update` routed before the mutex |
 | `test_shell_winutil.py` | first-start size ladder, clamping into a work area, the minimum and the fitting steps per Scale, the Scale ratio arithmetic, restoring onto present and missing monitors, the DWM border `COLORREF`, the helpers without a window; on a live hidden window: sizing frame insets, the minimum, no maximize, a DPI change keeping the logical size |
-| `test_shell_main.py` | arguments and file arguments, UI folder (source and frozen), port range, data paths, single instance and the second start's hand-over, window settings read safely, window geometry (first start, restore, Scale change, minimized window) |
+| `test_shell_pageserver.py` | the page server: no MIME table read on the first request, the port held from the moment it is chosen, the next port of the range, `no-cache` with an ETag and a 304, nothing outside the folder or for another host |
+| `test_shell_main.py` | arguments and file arguments, UI folder (source and frozen), data paths, single instance and the second start's hand-over, window settings read safely and from the settings file before the engine exists, the engine created once when the window shows and waited for (`EngineHandle`), window geometry (first start, restore, Scale change, minimized window) |
 
 `tests\shell_fake_engine.py` is the stand-in engine used by these tests and by `--fake`.
 

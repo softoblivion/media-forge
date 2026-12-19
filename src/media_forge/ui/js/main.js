@@ -190,6 +190,9 @@ function entrance() {
 }
 
 async function boot() {
+  // The kit learns the theme index.html restored before the scene is built, so the settings of ready() rebuild
+  // the scene only when they name another theme.
+  applyTheme(document.documentElement.dataset.theme);
   initBackground(document.getElementById('scene'));
   initLight();
   initToasts();

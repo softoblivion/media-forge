@@ -122,7 +122,7 @@ class Engine:
                     log.warning("ffmpeg download failed: %s", exc)
                     tool = None
                     self._toast("error", MSG_FFMPEG_DOWNLOAD)
-            caps = tools.probe_capabilities(tool)
+            caps = tools.capabilities(tool, self.paths)  # the recorded probe while the tools are unchanged
             caps["models"] = upscale.model_status(self.paths)
             with self._caps_lock:
                 self._tool = tool
